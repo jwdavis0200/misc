@@ -1,0 +1,48 @@
+-- f = the UD_ form table, col = the descriptive field holding the bad value
+SELECT COUNT(*)                                                      AS total_rows,
+       COUNT(CASE WHEN REGEXP_LIKE(f.col, '^[0-9]+$') THEN 1 END)      AS all_numeric,
+       COUNT(CASE WHEN NOT EXISTS (SELECT 1 FROM usr u
+                                    WHERE u.usr_login = f.col) THEN 1 END) AS not_a_login
+FROM   ud_yourform f;
+
+
+-- A: task instance key (ORC.ORC_TOS_INSTANCE_KEY — community-documented, unverified)
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM orc o WHERE o.orc_tos_instance_key=TO_NUM...l));
+
+-- B: process instance key
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM orc o WHERE o.orc_key=TO_NUM...l));
+
+-- C: account (object instance for user) key
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM oiu i WHERE i.oiu_key=TO_NUM...l));
+
+-- D: object instance key
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM obi b WHERE b.obi_key=TO_NUM...l));
+
+
+SELECT u.usr_login FROM orc o
+JOIN oiu i ON i.orc_key = o.orc_key
+JOIN usr u ON u.usr_key = i.usr_key
+WHERE o.orc_tos_instance_key = &bad_value;
+
+
+
+SELECT f.ud_yourform_key, f.orc_key, f.col AS stored_value,
+       u.usr_login AS resolved_login,
+       CASE WHEN u.usr_login IS NULL THEN 'UNRESOLVED' ELSE 'OK' END AS flag
+FROM   ud_yourform f
+LEFT   JOIN orc o ON o.orc_key = f.orc_key
+LEFT   JOIN oiu i ON i.orc_key = o.orc_key
+LEFT   JOIN usr u ON u.usr_key = i.usr_key
+WHERE  NOT EXISTS (SELECT 1 FROM usr x WHERE x.usr_login = f.col);
+
+
+
+SELECT o.orc_key, s.sch_status, m.mil_name
+FROM orc o JOIN osi i ON i.orc_key=o.orc_key
+JOIN sch s ON s.sch_key=i.sch_key JOIN mil m ON m.mil_key=i.mil_key
+WHERE s.sch_status IN ('P','W','R')
+  AND o.orc_key IN (SELECT orc_key FROM bak_ud_yourform_20261207);
