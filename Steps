@@ -1,0 +1,141 @@
+**Don't start with an UPDATE. The number you're looking at is unproven — it might be a task-instance key, a process-instance key, or an object-instance key, and the repair path differs for each. Prove it first, then choose between recon-backfill and a keyed DB update.**
+
+Your screenshot gives you the control group for free: rows 6–9 hold real logins (`IHXAHS`, `CMTUS15`, `CBDWMS08`), rows 10–16 hold numbers (`2199873`…`2182984`). Whatever resolution path you build must reproduce the logins on rows 6–9 *before* you trust it on rows 10–16.
+
+## Step 1 — scope it precisely (read-only)
+
+Name the exact objects first; everything below is parameterised on them.
+
+```sql
+-- f = the UD_ form table, col = the descriptive field holding the bad value
+SELECT COUNT(*)                                                      AS total_rows,
+       COUNT(CASE WHEN REGEXP_LIKE(f.col, '^[0-9]+$') THEN 1 END)      AS all_numeric,
+       COUNT(CASE WHEN NOT EXISTS (SELECT 1 FROM usr u
+                                    WHERE u.usr_login = f.col) THEN 1 END) AS not_a_login
+FROM   ud_yourform f;
+```
+
+`all_numeric` and `not_a_login` should come out close to equal. If a legit login format can be all digits in your estate, trust `not_a_login` only.
+
+## Step 2 — identify what the number actually is
+
+Run each candidate; the one that matches nearly every numeric row is the answer.
+
+```sql
+-- A: task instance key (ORC.ORC_TOS_INSTANCE_KEY — community-documented, unverified)
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM orc o WHERE o.orc_tos_instance_key=TO_NUM...l));
+
+-- B: process instance key
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM orc o WHERE o.orc_key=TO_NUM...l));
+
+-- C: account (object instance for user) key
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM oiu i WHERE i.oiu_key=TO_NUM...l));
+
+-- D: object instance key
+SELECT COUNT(*) FROM ud_yourform f WHERE REGEXP_LIKE(f.col,'^[0-9]+$')
+  AND EXISTS (SELECT 1 FROM obi b WHERE b.obi_key=TO_NUM...l));
+```
+
+If A wins, the fix can also work backwards from the bad value itself — the task instance leads to its own process instance and user:
+
+```sql
+SELECT u.usr_login FROM orc o
+JOIN oiu i ON i.orc_key = o.orc_key
+JOIN usr u ON u.usr_key = i.usr_key
+WHERE o.orc_tos_instance_key = &bad_value;
+```
+
+## Step 3 — derive the correct value and validate on the good rows
+
+```sql
+SELECT f.ud_yourform_key, f.orc_key, f.col AS stored_value,
+       u.usr_login AS resolved_login,
+       CASE WHEN u.usr_login IS NULL THEN 'UNRESOLVED' ELSE 'OK' END AS flag
+FROM   ud_yourform f
+LEFT   JOIN orc o ON o.orc_key = f.orc_key
+LEFT   JOIN oiu i ON i.orc_key = o.orc_key
+LEFT   JOIN usr u ON u.usr_key = i.usr_key
+WHERE  NOT EXISTS (SELECT 1 FROM usr x WHERE x.usr_login = f.col);
+```
+
+Then the proof — the same join over the *healthy* rows must return `stored_value = resolved_login` for every one:
+
+```sql
+SELECT COUNT(*) AS mismatches FROM (
+  SELECT f.col, u.usr_login FROM ud_yourform f
+  JOIN orc o ON o.orc_key = f.orc_key
+  JOIN oiu i ON i.orc_key = o.orc_key
+  JOIN usr u ON u.usr_key = i.usr_key
+  WHERE EXISTS (SELECT 1 FROM usr x WHERE x.usr_login = f.col))
+WHERE col <> usr_login;   -- must be 0
+```
+
+If that returns >0, your join path is wrong (likely because the row's `ORC_KEY` is an *update* instance, not the account's creating instance) — stop and resolve it before writing anything.
+
+Cardinality guard: `SELECT orc_key, COUNT(*) FROM oiu GROUP BY orc_key HAVING COUNT(*)>1` — an ORC_KEY mapping to two accounts would make the UPDATE ambiguous.
+
+## Step 4 — snapshot before any write
+
+```sql
+CREATE TABLE bak_ud_yourform_20261207 AS
+SELECT f.ud_yourform_key, f.orc_key, f.col AS old_value, SYSDATE AS snap_dt
+FROM   ud_yourform f
+WHERE  NOT EXISTS (SELECT 1 FROM usr x WHERE x.usr_login = f.col);
+```
+
+Rowcount must equal Step 1's `not_a_login`. Commit. Rollback is then a merge back from this table — no re-derivation needed.
+
+## Step 5 — choose the write path (this is the real decision)
+
+| | Branch A — reconciliation backfill | Branch B — keyed DB UPDATE |
+|---|---|---|
+| Use when | recon is enabled for that app instance and the target holds the truth | API-connected/disconnected accounts, or the field is display-only in OIM |
+| Mechanism | run recon (scheduled job for that resource object, or a per-account "Update" recon) so the **fixed mapping** writes the value | update the UD_ column from `USR.USR_LOGIN` |
+| OIM↔target | stays consistent | desyncs if the field also flows to the target via an adapter mapping |
+| Volume risk | heavy for thousands of accounts | cheap, but you own consistency |
+
+If the mapping you fixed is *outbound* (adapter writes this field to the target), Branch B silently diverges OIM from the target until the next recon overwrites your correction. If it's inbound/descriptive only, Branch B is the clean fix.
+
+## Step 6 — the batched, keyed UPDATE (Branch B)
+
+```sql
+UPDATE ud_yourform f
+SET    f.col = (SELECT u.usr_login
+                FROM   orc o
+                JOIN   oiu i ON i.orc_key = o.orc_key
+                JOIN   usr u ON u.usr_key = i.usr_key
+                WHERE  o.orc_key = f.orc_key)
+WHERE  f.ud_yourform_key IN (SELECT ud_yourform_key FROM bak_ud_yourform_20261207)
+  AND  EXISTS (SELECT 1 FROM orc o JOIN oiu i ON i.orc_key=o.orc_key
+               JOIN usr u ON u.usr_key=i.usr_key
+               WHERE o.orc_key = f.orc_key);
+```
+
+Rules for this statement: run in chunks (e.g. 1,000 keys per commit) so a failure leaves a known-good prefix; the `EXISTS` guard stops a correlated subquery returning NULL from blanking rows; touch no other column (OIM's version/rowversion column is not yours to bump).
+
+Before writing, make sure no process instance for those accounts is mid-flight — a pending/running task will overwrite your value or act on the old one:
+
+```sql
+SELECT o.orc_key, s.sch_status, m.mil_name
+FROM orc o JOIN osi i ON i.orc_key=o.orc_key
+JOIN sch s ON s.sch_key=i.sch_key JOIN mil m ON m.mil_key=i.mil_key
+WHERE s.sch_status IN ('P','W','R')
+  AND o.orc_key IN (SELECT orc_key FROM bak_ud_yourform_20261207);
+```
+
+Exclude those accounts from the batch and handle them after their tasks settle.
+
+## Step 7 — verify, in this order
+
+1. Re-run Step 1 → `not_a_login` = 0.
+2. Re-run the mismatch check from Step 3 → still 0.
+3. Open 3–5 affected accounts in Identity Self Service — the field shows the login.
+4. If the field is a reconciliation matching attribute, trigger one account's recon and confirm it *matches* rather than creating a duplicate account. That is the one check that proves the fix didn't just move the problem.
+5. Keep `bak_ud_yourform_20261207` until the next recon cycle has run clean.
+
+No cache purge is needed: OIM reads the UD_ row from the database on display; only form/process *metadata* is cached.
+
+Four things I'd need to collapse the remaining branches: the exact table.column, whether recon is enabled for that app instance, whether this field is mapped outbound in any adapter, and the affected row count.
