@@ -196,3 +196,12 @@ This value is descriptive — it names the account in account lists, certificati
 - `Thor.API.Operations.tcProvisioningOperationsIntf` Javadoc: https://docs.oracle.com/cd/E52734_01/oim/OMJAV/Thor/API/Operations/tcProvisioningOperationsIntf.html
 
 Companion runnable SQL file: `oim-descriptive-field-fix.sql`
+
+
+CREATE TABLE orc_descriptive_backup AS
+SELECT o.*
+FROM orc o
+WHERE o.orc_tos_instance_key=***
+AND EXISTS (SELECT 1 FROM ud_rimiar f
+WHERE f.orc_key = o.orc_key
+AND f.ud_rimiar_login IS NOT NULL);
